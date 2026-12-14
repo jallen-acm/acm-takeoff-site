@@ -442,7 +442,7 @@ const uid = () => Math.random().toString(36).slice(2, 9);
 
 /* wall takeoff defaults (the rules are explained where they are used) */
 const WALL_RULES = () => ({ studsPerLF: 1.1, plateWaste: 10, plateLen: 16, sheathWaste: 10, sheathExtra: 2, defaultH: 9 });
-const WALLS_DEFAULT = () => ({ level: "Level 1", fileName: "", page: 1, W: 0, H: 0, ftPerUnit: 0, scaleKey: "", crop: null, segs: [] });
+const WALLS_DEFAULT = () => ({ level: "Level 1", fileName: "", page: 1, W: 0, H: 0, ftPerUnit: 0, scaleKey: "", crop: null, segs: [], raw: [] });
 
 const DEFAULT_STATE = () => ({
   project: { name: "", customer: "", date: new Date().toISOString().slice(0, 10) },
@@ -1599,7 +1599,7 @@ async function wallLoadPage() {
         wallMsg("Kept the existing walls. Choose the original plan page to keep editing them.");
         return;
       }
-      Object.assign(w, { fileName: file.name, page: pageNo, W, H, ftPerUnit: 0, scaleKey: "", crop: null, segs: [] });
+      Object.assign(w, { fileName: file.name, page: pageNo, W, H, ftPerUnit: 0, scaleKey: "", crop: null, segs: [], raw: [] });
       persist();
     }
     wallView.render = render; wallView.isPdf = isPdf; wallView.sel = new Set(); wallView.pts = []; wallView.zoom = 1;
@@ -2148,7 +2148,10 @@ function wallGridTile(src, sx, sy, tw, th) {
 }
 
 /* Tiles overlap, so the same wall comes back from two or more tiles. Walls on
-   the same line (within tol) whose spans overlap are one wall: union them. */
+   the same line whose spans overlap are gathered into one run; along the run
+   each stretch takes the type most tiles agreed on. That way a wall is never
+   counted twice, and an exterior wall that lines up end to end with an
+   interior one stays its own wall instead of being swallowed by it. */
 function wallMerge(segs, tol) {
   const lists = { h: [], v: [] }, out = [];
   for (const s of segs) {
@@ -2157,20 +2160,106 @@ function wallMerge(segs, tol) {
     else if (dx <= tol / 2) lists.v.push({ c: (s.x1 + s.x2) / 2, a: Math.min(s.y1, s.y2), b: Math.max(s.y1, s.y2), s });
     else out.push({ ...s });
   }
-  const pass = list => {
-    list.sort((p, q) => (q.b - q.a) - (p.b - p.a));
-    const kept = [];
-    for (const it of list) {
-      const near = o => Math.abs(o.c - it.c) <= tol && it.a < o.b - tol / 3 && it.b > o.a + tol / 3;
-      const hit = kept.find(o => near(o) && o.s.kind === it.s.kind) || kept.find(near);
-      if (hit) { const w0 = hit.b - hit.a, w1 = it.b - it.a; hit.c = (hit.c * w0 + it.c * w1) / (w0 + w1); hit.a = Math.min(hit.a, it.a); hit.b = Math.max(hit.b, it.b); }
-      else kept.push({ ...it });
-    }
-    return kept;
+  const wide = tol * 3.2;                       // about 1.25 ft: the same wall traced a little off by one tile
+  const len = x => x.b - x.a;
+  const same = (o, it) => {
+    const dc = Math.abs(o.c - it.c), ov = Math.min(o.b, it.b) - Math.max(o.a, it.a);
+    return dc <= tol ? ov > tol / 3 : dc <= wide && ov >= 0.6 * Math.min(len(o), len(it));
   };
-  for (const o of pass(pass(lists.h))) out.push({ ...o.s, x1: o.a, y1: o.c, x2: o.b, y2: o.c });
-  for (const o of pass(pass(lists.v))) out.push({ ...o.s, x1: o.c, y1: o.a, x2: o.c, y2: o.b });
+  // most votes wins; on a tie the shortest piece wins, because a tile that broke the wall there saw a reason to
+  const pick = (items, f, prefer) => {
+    const groups = {};
+    for (const x of items) (groups[f(x)] = groups[f(x)] || []).push(x);
+    const short = g => Math.min(...g.map(len));
+    return Object.entries(groups).sort(([pk, p], [qk, q]) => q.length - p.length || (qk === prefer) - (pk === prefer) || short(p) - short(q))[0][1];
+  };
+  const runsOf = list => {
+    list.sort((p, q) => len(q) - len(p));
+    const runs = [];
+    for (const it of list) {
+      const hit = runs.find(o => same(o, it));
+      if (hit) { hit.a = Math.min(hit.a, it.a); hit.b = Math.max(hit.b, it.b); hit.m.push(it); }
+      else runs.push({ c: it.c, a: it.a, b: it.b, m: [it] });
+    }
+    for (let changed = true; changed;) {          // runs that grew into each other become one
+      changed = false;
+      for (let i = 0; i < runs.length && !changed; i++) for (let j = i + 1; j < runs.length; j++) if (same(runs[i], runs[j])) {
+        runs[i].a = Math.min(runs[i].a, runs[j].a); runs[i].b = Math.max(runs[i].b, runs[j].b); runs[i].m.push(...runs[j].m);
+        runs.splice(j, 1); changed = true; break;
+      }
+    }
+    return runs;
+  };
+  const resolve = run => {
+    const close = run.m.filter(x => Math.abs(x.c - run.c) <= tol), wsum = close.reduce((a, x) => a + len(x), 0);
+    const c = close.reduce((a, x) => a + x.c * len(x), 0) / wsum;
+    const cuts = [...new Set(run.m.flatMap(x => [x.a, x.b]))].sort((p, q) => p - q);
+    let parts = [];
+    for (let i = 0; i + 1 < cuts.length; i++) {
+      const a = cuts[i], b = cuts[i + 1], mid = (a + b) / 2;
+      let cover = run.m.filter(x => x.a <= mid && x.b >= mid);
+      if (!cover.length) continue;
+      cover = pick(cover, x => x.s.kind);
+      cover = pick(cover, x => x.s.framing, "2x6");   // a tie goes to 2x6: one tile saw the 2x6 label, the other had it out of view
+      const known = cover.filter(x => x.s.h > 0);
+      if (known.length) cover = pick(known, x => x.s.h);
+      cover = pick(cover, x => !!x.s.pt);
+      const rep = cover.sort((p, q) => len(q) - len(p))[0].s;
+      const key = [rep.kind, rep.framing, rep.h, rep.pt ? 1 : 0].join("|"), last = parts[parts.length - 1];
+      if (last && last.key === key && Math.abs(last.b - a) < 1e-6) last.b = b; else parts.push({ a, b, key, s: rep });
+    }
+    // a stretch whose height no tile could read takes it from the same wall next to it
+    for (const [i, p] of parts.entries()) if (!p.s.h) {
+      const n = [parts[i - 1], parts[i + 1]].find(q => q && q.s.h > 0 && q.s.kind === p.s.kind && q.s.framing === p.s.framing && (Math.abs(q.b - p.a) < 1e-6 || Math.abs(q.a - p.b) < 1e-6));
+      if (n) { p.s = { ...p.s, h: n.s.h }; p.key = [p.s.kind, p.s.framing, p.s.h, p.s.pt ? 1 : 0].join("|"); }
+    }
+    // a sliver left between two types belongs to its longer neighbour
+    for (let i = 0; i < parts.length && parts.length > 1;) {
+      if (len(parts[i]) >= tol * 1.5) { i++; continue; }
+      const prev = parts[i - 1], next = parts[i + 1];
+      const to = prev && Math.abs(prev.b - parts[i].a) < 1e-6 && (!next || Math.abs(next.a - parts[i].b) > 1e-6 || len(prev) >= len(next)) ? prev
+        : next && Math.abs(next.a - parts[i].b) < 1e-6 ? next : null;
+      if (!to) { i++; continue; }
+      if (to === prev) prev.b = parts[i].b; else next.a = parts[i].a;
+      parts.splice(i, 1);
+    }
+    // neighbours that ended up the same type are one wall
+    parts = parts.reduce((acc, p) => { const l = acc[acc.length - 1]; if (l && l.key === p.key && Math.abs(l.b - p.a) < 1e-6) l.b = p.b; else acc.push(p); return acc; }, []);
+    return parts.map(p => ({ c, a: p.a, b: p.b, s: p.s }));
+  };
+  for (const o of runsOf(lists.h).flatMap(resolve)) out.push({ ...o.s, x1: o.a, y1: o.c, x2: o.b, y2: o.c });
+  for (const o of runsOf(lists.v).flatMap(resolve)) out.push({ ...o.s, x1: o.c, y1: o.a, x2: o.c, y2: o.b });
   return out;
+}
+
+/* pixels per plan unit for tracing: about 31 px per foot (a stud wall is then
+   about 12 px thick), eased down by up to 12% when that needs fewer tiles —
+   every tile is a paid request */
+function wallTilePlan(regW, regH, ftPerUnit) {
+  const T = 1800, OV = 350, count = v => v <= T ? 1 : Math.ceil((v - OV) / (T - OV));
+  const tiles = p => count(regW * p) * count(regH * p);
+  let ppu = 31.25 * ftPerUnit;
+  while (tiles(ppu) > 12 || Math.max(regW, regH) * ppu > 9000) ppu *= 0.92;
+  let best = ppu;
+  for (let k = 0.99; k >= 0.879; k -= 0.01) if (tiles(ppu * k) < tiles(best)) best = ppu * k;
+  return { ppu: best, T, count };
+}
+
+/* tile results (page units, height 0 = not shown) → the walls on the drawing */
+function wallFromRaw(raw) {
+  const w = state.walls;
+  return wallMerge(raw, 0.4 / w.ftPerUnit).filter(s => wallLenFt(s) >= 0.5)
+    .map(s => ({ id: uid(), x1: s.x1, y1: s.y1, x2: s.x2, y2: s.y2, kind: s.kind, framing: s.framing, h: s.h || state.wallRules.defaultH, pt: !!s.pt, note: s.note || "", ...(s.h ? {} : { hGuess: true }) }));
+}
+/* rebuild the walls from the saved AI answers, e.g. after the joining rules improve — no new AI cost */
+function wallRemerge() {
+  const w = state.walls;
+  if (!w.raw || !w.raw.length || !w.ftPerUnit) return 0;
+  wallKeep();
+  w.segs = wallFromRaw(w.raw);
+  wallView.sel = new Set();
+  persist(); wallDraw(); renderWallTotals();
+  return w.segs.length;
 }
 
 async function wallFind() {
@@ -2189,10 +2278,7 @@ async function wallFind() {
   try {
     wallMsg("Rendering the plan at measuring resolution…");
     const reg = w.crop || { x: 0, y: 0, w: w.W, h: w.H };
-    const T = 1800, OV = 350;
-    let ppu = 31.25 * w.ftPerUnit;                       // ~31 px per foot: a stud wall is about 12 px thick
-    const count = v => v <= T ? 1 : Math.ceil((v - OV) / (T - OV));
-    while (count(reg.w * ppu) * count(reg.h * ppu) > 12 || Math.max(reg.w, reg.h) * ppu > 9000) ppu *= 0.92;
+    const { ppu, T, count } = wallTilePlan(reg.w, reg.h, w.ftPerUnit);
     const RW = Math.round(reg.w * ppu), RH = Math.round(reg.h * ppu);
     const big = document.createElement("canvas"); big.width = RW; big.height = RH;
     await wallView.render(big, ppu, reg.x, reg.y);
@@ -2211,7 +2297,7 @@ async function wallFind() {
         content.push({ type: "image", source: { type: "base64", media_type: "image/jpeg", data: o.toDataURL("image/jpeg", 0.8).split(",")[1] } });
       }
       content.push({ type: "text", text: WALL_TRACE_PROMPT({ w: tw, h: th }, nx * ny > 1) });
-      tiles.push({ ox, oy, content });
+      tiles.push({ ox, oy, content, i: tiles.length });
     }
     if (!tiles.length) throw new Error("nothing is drawn in the marked area");
     let done = 0, cost = 0, fallback = false;
@@ -2224,17 +2310,20 @@ async function wallFind() {
         cost += run.cost; fallback = fallback || run.viaFallback; done++;
         for (const s of run.parsed.segments || []) raw.push({
           x1: reg.x + (t.ox + s.x1) / ppu, y1: reg.y + (t.oy + s.y1) / ppu, x2: reg.x + (t.ox + s.x2) / ppu, y2: reg.y + (t.oy + s.y2) / ppu,
-          kind: s.kind === "ext" ? "ext" : "int", framing: s.framing === "2x6" ? "2x6" : "2x4", h: +s.height_ft > 0 ? +s.height_ft : 0, pt: !!s.on_slab, note: s.note || "",
+          kind: s.kind === "ext" ? "ext" : "int", framing: s.framing === "2x6" ? "2x6" : "2x4", h: +s.height_ft > 0 ? +s.height_ft : 0, pt: !!s.on_slab, note: s.note || "", t: t.i,
         });
         for (const n of run.parsed.uncertain || []) if (n && !notes.includes(n)) notes.push(n);
       }
     };
     await Promise.all(Array.from({ length: Math.min(3, tiles.length) }, worker));
     clearInterval(timer); timer = null;
-    const merged = wallMerge(raw, 0.4 / w.ftPerUnit).filter(s => wallLenFt(s) >= 0.5);
-    if (!merged.length) throw new Error("no walls were found — check that the marked area is a floor plan");
+    const found = wallFromRaw(raw);
+    if (!found.length) throw new Error("no walls were found — check that the marked area is a floor plan");
     wallKeep();
-    w.segs = merged.map(s => ({ id: uid(), x1: s.x1, y1: s.y1, x2: s.x2, y2: s.y2, kind: s.kind, framing: s.framing, h: s.h || state.wallRules.defaultH, pt: s.pt, note: s.note, ...(s.h ? {} : { hGuess: true }) }));
+    // the AI's answers are kept so the walls can be rebuilt later without paying again
+    const r1 = v => Math.round(v * 10) / 10;
+    w.raw = raw.map(s => ({ ...s, x1: r1(s.x1), y1: r1(s.y1), x2: r1(s.x2), y2: r1(s.y2) }));
+    w.segs = found;
     wallView.sel = new Set();
     persist(); wallMode("select"); renderWallTotals();
     const tot = k => w.segs.filter(s => s.kind === k).reduce((a, s) => a + wallLenFt(s), 0);
